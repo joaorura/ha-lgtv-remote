@@ -112,12 +112,12 @@ class TestKeyboardFocus(unittest.TestCase):
 class TestKey(unittest.TestCase):
     def test_backspace(self):
         a = li.map_key("backspace")
-        self.assertEqual(a["uri"], "com.webos.service.ime/deleteCharacters")
+        self.assertEqual(a["uri"], "ssap://com.webos.service.ime/deleteCharacters")
         self.assertEqual(a["payload"], {"count": 1})
 
     def test_enter(self):
         self.assertEqual(li.map_key(" ENTER ")["uri"],
-                         "com.webos.service.ime/sendEnterKey")
+                         "ssap://com.webos.service.ime/sendEnterKey")
 
     def test_unknown(self):
         self.assertIsNone(li.map_key("F13"))
@@ -229,8 +229,8 @@ class TestDispatch(unittest.TestCase):
         self.run_cmd("key", {"key": "BACKSPACE"})
         self.run_cmd("key", {"key": "F13"})
         self.assertEqual(self.ssap, [
-            ("com.webos.service.ime/insertText", {"text": "hi", "replace": 0}),
-            ("com.webos.service.ime/deleteCharacters", {"count": 1})])
+            ("ssap://com.webos.service.ime/insertText", {"text": "hi", "replace": 0}),
+            ("ssap://com.webos.service.ime/deleteCharacters", {"count": 1})])
 
     def test_button(self):
         self.run_cmd("button", {"name": "info"})
@@ -247,6 +247,81 @@ class TestDispatch(unittest.TestCase):
     def test_unknown_topic(self):
         self.run_cmd("xyz", {})
         self.assertEqual(self.sent + self.ssap, [])
+
+
+class FakeWs:
+    """Fake WebSocket: records what was sent and answers with `reply`."""
+
+    def __init__(self, reply):
+        self.reply = reply
+        self.sent = []
+        self.queue = asyncio.Queue()
+
+    async def send(self, raw):
+        body = json.loads(raw)
+        self.sent.append(body)
+        r = dict(self.reply)
+        r["id"] = body["id"]
+        await self.queue.put(json.dumps(r))
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self.queue.get()
+
+    async def close(self):
+        pass
+
+
+class TestSSAP(unittest.TestCase):
+    """The TV answers 404 to URIs without the ssap:// prefix."""
+
+    ERROR_404 = {"type": "error", "error": "404 no such service or method",
+                 "payload": {}}
+
+    def test_uri_gets_prefix(self):
+        self.assertEqual(li.ssap_uri("com.webos.service.ime/insertText"),
+                         "ssap://com.webos.service.ime/insertText")
+        self.assertEqual(li.ssap_uri("ssap://a/b"), "ssap://a/b")
+
+    def test_response_error(self):
+        self.assertEqual(li.response_error(self.ERROR_404),
+                         "404 no such service or method")
+        self.assertEqual(li.response_error(
+            {"type": "response", "payload": {"returnValue": False,
+                                             "errorText": "x"}}), "x")
+        self.assertIsNone(li.response_error(
+            {"type": "response", "payload": {"returnValue": True}}))
+
+    def test_request_sends_prefixed_uri(self):
+        async def scenario():
+            ws = FakeWs({"type": "response", "payload": {"returnValue": True}})
+            client = li.SSAPClient(ws, None)
+            await client.request("com.webos.service.ime/insertText",
+                                 {"text": "hi", "replace": 0})
+            await client.close()
+            return ws.sent
+        sent = asyncio.run(scenario())
+        self.assertEqual(sent[0]["uri"],
+                         "ssap://com.webos.service.ime/insertText")
+
+    def test_daemon_does_not_swallow_tv_error(self):
+        cfg = {"host": "h", "client_key": "k", "mqtt_host": "b",
+               "mqtt_port": 1883, "topic_prefix": "lgtv/input"}
+        d = li.Daemon(cfg, NullLog())
+
+        async def scenario():
+            d.ssap = li.SSAPClient(FakeWs(self.ERROR_404), None)
+            d.tv_ws_ok = True
+            try:
+                with self.assertRaises(RuntimeError) as ctx:
+                    await d.ssap_request("com.webos.service.ime/insertText",
+                                         {"text": "hi", "replace": 0})
+            finally:
+                await d.ssap.close()
+            return str(ctx.exception)
+        self.assertIn("404", asyncio.run(scenario()))
 
 
 if __name__ == "__main__":

@@ -15,10 +15,10 @@ MQTT contract (JSON payloads, all under ``<prefix>/``; default ``lgtv/input``):
     scroll {"dx": 0, "dy": -3..3}
            -> pointer: {"type":"scroll","dx":dx,"dy":dy}
     text   {"text": "..."}  (up to 512 characters)
-           -> SSAP com.webos.service.ime/insertText {"text":..., "replace":0}
+           -> SSAP ssap://com.webos.service.ime/insertText {"text":..., "replace":0}
     key    {"key": "BACKSPACE"|"ENTER"}
-           BACKSPACE -> SSAP com.webos.service.ime/deleteCharacters {"count":1}
-           ENTER     -> SSAP com.webos.service.ime/sendEnterKey {}
+           BACKSPACE -> SSAP ssap://com.webos.service.ime/deleteCharacters {"count":1}
+           ENTER     -> SSAP ssap://com.webos.service.ime/sendEnterKey {}
                         (if the TV refuses, falls back to the pointer ENTER button)
     button {"name": "UP"|"DOWN"|"LEFT"|"RIGHT"|"ENTER"|"BACK"|"HOME"|...}
            -> pointer: type:button name:<NAME>
@@ -257,6 +257,29 @@ def keyboard_focus(message):
     return None
 
 
+def ssap_uri(uri):
+    """Ensure the ssap:// prefix (without it the TV answers 404 no such service)."""
+    return uri if uri.startswith("ssap://") else "ssap://" + uri
+
+
+def response_error(response):
+    """Error text of an SSAP response, or None if it was accepted.
+
+    The TV reports errors in two ways: {"type": "error", "error": "..."} or
+    {"type": "response", "payload": {"returnValue": false, "errorText": ...}}.
+    """
+    if not isinstance(response, dict):
+        return "invalid response"
+    payload = response.get("payload")
+    payload = payload if isinstance(payload, dict) else {}
+    if response.get("type") == "error":
+        return str(response.get("error") or payload.get("errorText") or "error")
+    if payload.get("returnValue") is False or response.get("returnValue") is False:
+        return str(payload.get("errorText") or payload.get("errorCode")
+                   or response.get("errorText") or "returnValue=false")
+    return None
+
+
 def map_key(key):
     """Map a key to its SSAP action. Returns a dict or None (unsupported)."""
     if not isinstance(key, str):
@@ -264,11 +287,11 @@ def map_key(key):
     key = key.strip().upper()
     if key == "BACKSPACE":
         return {"kind": "ssap",
-                "uri": "com.webos.service.ime/deleteCharacters",
+                "uri": "ssap://com.webos.service.ime/deleteCharacters",
                 "payload": {"count": 1}}
     if key == "ENTER":
         return {"kind": "ssap",
-                "uri": "com.webos.service.ime/sendEnterKey",
+                "uri": "ssap://com.webos.service.ime/sendEnterKey",
                 "payload": {}}
     return None
 
@@ -462,7 +485,7 @@ class SSAPClient:
         }, timeout=timeout)
 
     async def request(self, uri, payload=None, timeout=10):
-        return await self._request({"type": "request", "uri": uri,
+        return await self._request({"type": "request", "uri": ssap_uri(uri),
                                     "payload": payload or {}},
                                    timeout=timeout)
 
@@ -474,7 +497,7 @@ class SSAPClient:
         self.pending[mid] = future
         try:
             await self.ws.send(json.dumps({"id": mid, "type": "subscribe",
-                                           "uri": uri,
+                                           "uri": ssap_uri(uri),
                                            "payload": payload or {}}))
             return await asyncio.wait_for(future, timeout=timeout)
         except Exception:
@@ -777,10 +800,9 @@ class Daemon:
         if self.ssap is None or not self.tv_ws_ok:
             raise ConnectionError("main ws unavailable")
         response = await self.ssap.request(uri, payload or {}, timeout=10)
-        if response.get("returnValue") is False:
-            raise RuntimeError("TV refused %s: %s"
-                               % (uri, response.get("errorText")
-                                  or response.get("errorCode") or "error"))
+        error = response_error(response)
+        if error is not None:
+            raise RuntimeError("TV refused %s: %s" % (uri, error))
         return response
 
     async def run_command(self, sub, payload):
@@ -830,7 +852,7 @@ class Daemon:
                                  % TEXT_LIMIT)
             try:
                 await self.ssap_request(
-                    "com.webos.service.ime/insertText",
+                    "ssap://com.webos.service.ime/insertText",
                     {"text": text, "replace": 0})
             except (ConnectionError, RuntimeError, asyncio.TimeoutError) as exc:
                 self.log.warning("command text: %s" % exc)
@@ -1140,9 +1162,9 @@ async def self_test(cfg, log, full=False, button=None):
 
         try:
             response = await ssap.request(
-                "com.webos.service.ime/insertText",
+                "ssap://com.webos.service.ime/insertText",
                 {"text": "", "replace": 0})
-            ok = response.get("returnValue") is not False
+            ok = response_error(response) is None
             step("insertText ''", ok, json.dumps(response,
                                                  ensure_ascii=False)[:200])
         except Exception as exc:
@@ -1151,8 +1173,8 @@ async def self_test(cfg, log, full=False, button=None):
 
         try:
             response = await ssap.request(
-                "com.webos.service.ime/sendEnterKey", {})
-            ok = response.get("returnValue") is not False
+                "ssap://com.webos.service.ime/sendEnterKey", {})
+            ok = response_error(response) is None
             step("sendEnterKey (ENTER probe)", ok,
                  json.dumps(response, ensure_ascii=False)[:200])
         except Exception as exc:
