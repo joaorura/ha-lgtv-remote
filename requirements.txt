@@ -1,0 +1,2 @@
+websockets>=12
+paho-mqtt>=2.0

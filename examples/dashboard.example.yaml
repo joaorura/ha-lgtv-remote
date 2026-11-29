@@ -1,0 +1,12 @@
+# Lovelace resource (Settings > Dashboards > Resources): /local/lgtv-input-cards.js  (type: module)
+# topic_prefix must match "topic_prefix" in the daemon config (default: lgtv/input).
+type: vertical-stack
+cards:
+  - type: custom:lgtv-remote
+    topic_prefix: lgtv/input
+    show_extra: true        # volume, channel, play/pause, etc.
+  - type: custom:lgtv-touchpad
+    topic_prefix: lgtv/input
+    sensitivity: 1.6        # multiplier applied to finger movement
+  - type: custom:lgtv-keyboard
+    topic_prefix: lgtv/input

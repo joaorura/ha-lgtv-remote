@@ -1,0 +1,10 @@
+{
+  "host": "192.168.1.50",
+  "client_key": "your-client-key",
+  "mqtt_host": "mqtt.local",
+  "mqtt_port": 1883,
+  "mqtt_username": null,
+  "mqtt_password": null,
+  "topic_prefix": "lgtv/input",
+  "log_file": null
+}

@@ -1,0 +1,32 @@
+# Template unit: install the package in a virtualenv at /opt/ha-lgtv-remote
+# (see README), then enable with:   systemctl enable --now lgtv-remote@<user>
+# The instance name (%i) is the unprivileged user the daemon runs as; its config
+# is read from ~/.config/lgtv-remote.json (chmod 600) unless LGTV_REMOTE_CONFIG is set.
+[Unit]
+Description=lgtv-remote: pointer, keyboard and remote buttons for LG webOS TVs over MQTT (user %i)
+Documentation=https://github.com/joaorura/ha-lgtv-remote
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=%i
+ExecStart=/opt/ha-lgtv-remote/venv/bin/lgtv-remote
+# Optional secrets/overrides (LGTV_CLIENT_KEY, MQTT_PASSWORD, ...), one KEY=value per line.
+EnvironmentFile=-/etc/default/lgtv-remote
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

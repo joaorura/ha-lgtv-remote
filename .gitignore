@@ -1,0 +1,9 @@
+config.json
+*.log
+__pycache__/
+*.pyc
+.env
+.venv/
+*.egg-info/
+build/
+dist/
