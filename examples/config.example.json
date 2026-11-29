@@ -6,5 +6,11 @@
   "mqtt_username": null,
   "mqtt_password": null,
   "topic_prefix": "lgtv/input",
-  "log_file": null
+  "log_file": null,
+  "capture_interval_s": 0,
+  "device_name": "LG TV",
+  "discovery_prefix": "homeassistant",
+  "jellyfin_url": null,
+  "jellyfin_api_key": null,
+  "jellyfin_device": null
 }

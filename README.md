@@ -1,7 +1,7 @@
 # ha-lgtv-remote
 
-Pointer / touchpad, on-screen keyboard and remote buttons for **LG webOS TVs** in
-**Home Assistant**, driven over MQTT.
+Pointer / touchpad, on-screen keyboard, remote buttons, **screen capture** and a
+rich **TV state** feed for **LG webOS TVs** in **Home Assistant**, driven over MQTT.
 
 Home Assistant's built-in `webostv` integration can power the TV on/off, change
 inputs and send some buttons, but it does not expose the Magic Remote **pointer**
@@ -19,6 +19,15 @@ Python daemon plus three Lovelace cards:
   whether a text field is focused on the TV.
 - **Remote buttons**: D-pad, OK, Back, Home, Info, volume, channel, playback, ...
   (`custom:lgtv-remote`).
+- **Screen capture**: grabs what is on the TV screen (`ssap://tv/executeOneShot`, a
+  1920x1080 JPEG) and publishes it to an MQTT `image` entity; on demand (button) or on
+  an interval. All-black captures (typical of DRM-protected apps) are flagged.
+- **TV state**: power, foreground app (id + friendly name), volume/mute, sound output,
+  external input, live TV channel/program and, optionally, the exact title / episode /
+  position from **Jellyfin** when the Jellyfin app is playing. Published as one retained
+  JSON document, event-driven through SSAP subscriptions. Handy as context for a voice
+  assistant or LLM agent.
+- **Home Assistant MQTT discovery** for the screen image, a capture button and sensors.
 - Daemon health published as a retained MQTT status; automatic reconnection to the
   TV and to the broker; commands are validated and clamped before being sent.
 
@@ -28,6 +37,8 @@ Python daemon plus three Lovelace cards:
   mobile connection enabled.
 - An MQTT broker that Home Assistant is connected to (e.g. Mosquitto).
 - A host to run the daemon: Python 3.11+, `websockets >= 12`, `paho-mqtt >= 2.0`.
+  [Pillow](https://pypi.org/project/pillow/) is optional (better black-screen detection;
+  without it the JPEG size is used as a heuristic).
 - Home Assistant with the MQTT integration (the cards call `mqtt.publish`).
 
 ## Install the daemon
@@ -56,10 +67,17 @@ $EDITOR ~/.config/lgtv-remote.json
 | `mqtt_username` / `mqtt_password` | `null` | broker credentials, if any |
 | `topic_prefix` | `lgtv/input` | MQTT topic prefix; must match the cards |
 | `log_file` | `null` | optional rotated log file; by default logs go to stderr/journald |
+| `capture_interval_s` | `0` | automatic screen capture interval in seconds (`0` = off, minimum 5) |
+| `state_topic` / `screen_topic` | `<base>/state`, `<base>/screen` | override the output topics (`<base>` = prefix without its last level) |
+| `discovery` / `discovery_prefix` | `true` / `homeassistant` | publish Home Assistant MQTT discovery |
+| `discovery_node_id` / `device_name` | `lgtv_remote` / `LG TV` | discovery node id and HA device name |
+| `jellyfin_url` / `jellyfin_api_key` | `null` | optional Jellyfin server and API key for `now_playing` |
+| `jellyfin_device` | `null` | DeviceName substring of the TV session; default: match by the TV IP |
+| `jellyfin_poll_s` | `10` | Jellyfin polling interval while the Jellyfin app is in the foreground |
 
 Environment variables take precedence over the file: `LGTV_HOST`, `LGTV_CLIENT_KEY`,
 `MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `LGTV_TOPIC_PREFIX`,
-`LGTV_REMOTE_LOG`. The config path can also be given with `--config` or
+`LGTV_REMOTE_LOG`, `LGTV_CAPTURE_INTERVAL`, `JELLYFIN_URL`, `JELLYFIN_API_KEY`. The config path can also be given with `--config` or
 `$LGTV_REMOTE_CONFIG` (default `~/.config/lgtv-remote.json`).
 
 Try it before enabling the service:
@@ -138,6 +156,59 @@ All topics live under `topic_prefix` (default `lgtv/input`). Payloads are JSON o
 | `status` (published, retained) | `{"ok","tv_ws","pointer","keyboard","host","ts"}` | daemon health |
 | `keyboard` (published, retained) | `{"focus":bool,"ts"}` | a text field is open on the TV |
 | `error` (published) | `{"error","command","ts"}` | command failure |
+| `capture` | `{}` | capture the TV screen |
+
+Output topics outside the prefix (`<base>` is the prefix without its last level, so
+`lgtv/input` gives `lgtv`):
+
+| topic | payload |
+|---|---|
+| `<base>/screen/image` (retained) | raw JPEG bytes |
+| `<base>/screen/meta` (retained) | `{"ok","ts","time","trigger","app_id","app_name","error","bytes","width","height","black","black_method","drm_suspected"}` |
+| `<base>/state` (retained, on change) | `{"connected","power","app_id","app_name","media_state","title","volume","muted","sound_output","input","channel","program","now_playing","ts"}` |
+
+Example `lgtv/state` while the Jellyfin app plays an episode:
+
+```json
+{"connected": true, "power": "Active", "app_id": "org.jellyfin.webos",
+ "app_name": "Jellyfin", "media_state": "playing", "title": "Show S01E02 — Pilot",
+ "volume": 12, "muted": false, "sound_output": "tv_speaker", "input": null,
+ "channel": null, "program": null,
+ "now_playing": {"source": "jellyfin", "type": "Episode", "title": "Show S01E02 — Pilot",
+   "series": "Show", "season": 1, "episode": 2, "position_s": 600, "duration_s": 2600,
+   "paused": false, "...": "..."},
+ "ts": 1767312000}
+```
+
+### Home Assistant entities (MQTT discovery)
+
+With `device_name` `LG TV` the daemon creates: `image.lg_tv_tv_screen` (TV screen),
+`button.lg_tv_capture_screen`, and the sensors `lg_tv_current_app`, `lg_tv_now_playing`,
+`lg_tv_media_state`, `lg_tv_tv_state` (the full state JSON as attributes) and
+`lg_tv_last_capture` (capture metadata as attributes).
+
+### What webOS exposes (tested on webOS 4.5)
+
+| SSAP endpoint | works | gives |
+|---|---|---|
+| `tv/executeOneShot` | yes | `imageUri` of a 1920x1080 JPEG served by the TV on port 3000 |
+| `com.webos.applicationManager/getForegroundAppInfo` | yes, subscribable | foreground `appId` |
+| `com.webos.applicationManager/listApps`, `listLaunchPoints` | yes | app ids and titles |
+| `com.webos.media/getForegroundAppInfo` | no on 4.5 (404; webOS 5+) | media pipeline play state |
+| `audio/getVolume`, `audio/getStatus` | yes, subscribable | volume and mute |
+| `com.webos.service.apiadapter/audio/getSoundOutput` | yes, subscribable | sound output |
+| `tv/getExternalInputList` | yes | inputs with label, appId and connected flag |
+| `tv/getCurrentChannel` / `tv/getChannelProgramInfo` | yes / live TV only | channel and EPG |
+| `com.webos.service.tvpower/power/getPowerState` | yes, subscribable | `Active`, `Screen Off`, ... |
+| `settings/getSystemSettings` | partial | backlight/contrast/brightness/color; `pictureMode` and `soundMode` refused |
+| `com.webos.service.update/getCurrentSWInformation` | no (401) | |
+
+Limitations: on webOS 4.5 there is no media play state over SSAP, so `media_state` only
+comes from Jellyfin. For YouTube, the TV's DIAL endpoint (`http://<tv>:36866/apps/YouTube`)
+only says whether the app is running; reading the current video would require joining the
+YouTube "Lounge" as a remote, which pops a notification on the TV, so it is not done. DRM
+apps (Netflix, Disney+, ...) may return a black capture; the meta then has
+`"black": true, "drm_suspected": true`.
 
 Quick test without the cards:
 
@@ -175,6 +246,24 @@ cards:
 user; for non-admin users the cards still send commands and the dot stays grey.
 The card UI is in English, or Portuguese when the browser language is `pt*`.
 
+The screen and state entities need no custom card:
+
+```yaml
+type: vertical-stack
+cards:
+  - type: picture-entity
+    entity: image.lg_tv_tv_screen
+    show_state: false
+  - type: entities
+    entities:
+      - button.lg_tv_capture_screen
+      - sensor.lg_tv_last_capture
+      - sensor.lg_tv_current_app
+      - sensor.lg_tv_now_playing
+      - sensor.lg_tv_media_state
+      - sensor.lg_tv_tv_state
+```
+
 ## Troubleshooting
 
 - **`--self-test` fails to connect**: the TV is off/asleep, on another network/VLAN, or
@@ -202,7 +291,9 @@ python3 -m unittest discover -s tests -v
 ## Em português (resumo)
 
 Daemon Python + 3 cards Lovelace que adicionam ao Home Assistant o touchpad (ponteiro do
-Magic Remote), o teclado e os botões do controle de TVs LG webOS, via MQTT. Instale o
+Magic Remote), o teclado e os botões do controle de TVs LG webOS, via MQTT, além da captura
+da tela (entidade `image`) e de um JSON de estado da TV (app aberto, volume, entrada, canal
+e, opcionalmente, o que o Jellyfin está tocando). Instale o
 daemon (veja *Install the daemon*), obtenha a `client_key` da integração `webostv`
 (`.storage/core.config_entries`, campo `client_secret`) e copie `www/lgtv-input-cards.js` para
 `config/www/`, registrando-o como recurso *módulo JavaScript*. Os cards usam português

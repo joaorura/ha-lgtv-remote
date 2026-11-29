@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ha-lgtv-remote"
-version = "1.1.1"
-description = "Pointer/touchpad, keyboard and remote buttons for LG webOS TVs, driven over MQTT (Home Assistant friendly)"
+version = "1.2.0"
+description = "Pointer/touchpad, keyboard, remote buttons, screen capture and TV state for LG webOS TVs, driven over MQTT (Home Assistant friendly)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

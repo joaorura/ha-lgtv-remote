@@ -10,3 +10,15 @@ cards:
     sensitivity: 1.6        # multiplier applied to finger movement
   - type: custom:lgtv-keyboard
     topic_prefix: lgtv/input
+  # Screen and state (entities created by the daemon's MQTT discovery; device_name "LG TV")
+  - type: picture-entity
+    entity: image.lg_tv_tv_screen
+    show_state: false
+  - type: entities
+    entities:
+      - button.lg_tv_capture_screen
+      - sensor.lg_tv_last_capture
+      - sensor.lg_tv_current_app
+      - sensor.lg_tv_now_playing
+      - sensor.lg_tv_media_state
+      - sensor.lg_tv_tv_state

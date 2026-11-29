@@ -1,5 +1,5 @@
-"""lgtv-remote: pointer (Magic Remote), keyboard (IME) and remote buttons for
-LG webOS TVs, driven over MQTT.
+"""lgtv-remote: pointer (Magic Remote), keyboard (IME), remote buttons, screen
+capture and TV state for LG webOS TVs, driven over MQTT.
 
 Keeps a persistent SSAP connection to the TV and a pointer socket
 (``netinput.pointer.sock``) obtained on demand. Consumes commands from the MQTT
@@ -32,7 +32,23 @@ ssap://com.webos.service.ime/registerRemoteKeyboard and publishes (retained)
 <prefix>/keyboard {"focus": bool, "ts": <epoch>} -- focus=true while a text
 field is open on the TV.
 
-Published state (retain=True every 30 s and on every transition):
+    capture {}
+           -> SSAP ssap://tv/executeOneShot; downloads the JPEG from the TV and
+              publishes <base>/screen/image (JPEG bytes, retained) and
+              <base>/screen/meta (retained JSON: ok, time, app_id, app_name,
+              bytes, width, height, black, drm_suspected, error). <base> is
+              the prefix without its last level (lgtv/input -> lgtv).
+              "capture_interval_s" > 0 captures automatically.
+
+TV state (retained JSON on <base>/state, published on every change): power,
+foreground app (id + name), volume/mute, sound output, external input,
+channel/program (live TV) and, with Jellyfin configured and the Jellyfin app
+in the foreground, now_playing (title, series, episode, position, duration,
+paused). It comes from SSAP subscriptions; only Jellyfin and the EPG are
+polled. The daemon also publishes Home Assistant MQTT discovery (image,
+capture button and sensors).
+
+Daemon status (retain=True every 30 s and on every transition):
     <prefix>/status
     {"ok": bool, "tv_ws": bool, "pointer": bool, "keyboard": bool|null,
      "host": "...", "ts": <epoch>}
@@ -41,7 +57,8 @@ Configuration: JSON file (--config, $LGTV_REMOTE_CONFIG or
 ~/.config/lgtv-remote.json) and/or environment variables, which take
 precedence:
     LGTV_HOST, LGTV_CLIENT_KEY, MQTT_HOST, MQTT_PORT, MQTT_USERNAME,
-    MQTT_PASSWORD, LGTV_TOPIC_PREFIX, LGTV_REMOTE_LOG
+    MQTT_PASSWORD, LGTV_TOPIC_PREFIX, LGTV_REMOTE_LOG, LGTV_CAPTURE_INTERVAL,
+    JELLYFIN_URL, JELLYFIN_API_KEY
 
 Usage:
     lgtv-remote                     daemon (systemd)
@@ -88,6 +105,9 @@ ENV_CONFIG = {
     "MQTT_PASSWORD": "mqtt_password",
     "LGTV_TOPIC_PREFIX": "topic_prefix",
     "LGTV_REMOTE_LOG": "log_file",
+    "LGTV_CAPTURE_INTERVAL": "capture_interval_s",
+    "JELLYFIN_URL": "jellyfin_url",
+    "JELLYFIN_API_KEY": "jellyfin_api_key",
 }
 
 # Buttons accepted by the pointer socket (webOS / aiowebostv names).
@@ -115,7 +135,20 @@ DEFAULTS = {
     "mqtt_username": None,
     "mqtt_password": None,
     "log_file": None,  # None = stderr only (journald under systemd)
+    "capture_interval_s": 0,      # 0 = automatic capture disabled
+    "state_topic": None,          # default <base>/state
+    "screen_topic": None,         # default <base>/screen
+    "discovery": True,
+    "discovery_prefix": "homeassistant",
+    "discovery_node_id": "lgtv_remote",
+    "device_name": "LG TV",
+    "jellyfin_url": None,         # optional: title/position from Jellyfin
+    "jellyfin_api_key": None,
+    "jellyfin_device": None,      # DeviceName substring; default: TV IP
+    "jellyfin_poll_s": 10,
 }
+CAPTURE_INTERVAL_MIN = 5
+PROGRAM_INTERVAL = 60
 
 
 class InvalidConfig(Exception):
@@ -306,6 +339,438 @@ def build_status(tv_ws, pointer, host, ts, mqtt_ok=True, keyboard=None):
         "host": str(host),
         "ts": int(ts),
     }
+
+
+
+# --------------------------------------------------------------------------
+# screen capture and TV state (pure, testable without network)
+# --------------------------------------------------------------------------
+
+APP_JELLYFIN = "org.jellyfin.webos"
+APP_LIVETV = "com.webos.app.livetv"
+FIXED_APP_NAMES = {APP_LIVETV: "Live TV"}
+CAPTURE_MAX_BYTES = 8 * 1024 * 1024
+BLACK_THRESHOLD = 16          # max luminance (0..255) for a "black screen"
+BLACK_BYTES_PER_PIXEL = 0.01  # heuristic without Pillow: nearly empty JPEG
+TICKS_PER_SECOND = 10_000_000
+
+try:  # Pillow is optional: without it black detection uses the JPEG size
+    from PIL import Image as _PIL_IMAGE
+except ImportError:  # pragma: no cover - depends on the environment
+    _PIL_IMAGE = None
+
+
+def output_topics(cfg):
+    """Topics outside the command prefix: TV state and screen image.
+
+    Default: the "base" is the prefix without its last level
+    (lgtv/input -> lgtv): <base>/state, <base>/screen/image, <base>/screen/meta.
+    """
+    prefix = cfg["topic_prefix"].rstrip("/")
+    base = prefix.rsplit("/", 1)[0] if "/" in prefix else prefix
+    state = (cfg.get("state_topic") or base + "/state").rstrip("/")
+    screen = (cfg.get("screen_topic") or base + "/screen").rstrip("/")
+    return {"state": state, "image": screen + "/image",
+            "meta": screen + "/meta"}
+
+
+def capture_uri(response, host):
+    """Extract and validate executeOneShot's imageUri (plain http, TV only)."""
+    payload = response.get("payload") if isinstance(response, dict) else None
+    uri = payload.get("imageUri") if isinstance(payload, dict) else None
+    if not isinstance(uri, str) or not uri:
+        return None
+    from urllib.parse import urlsplit
+    parts = urlsplit(uri)
+    if parts.scheme != "http" or parts.hostname != host:
+        return None
+    return uri
+
+
+def jpeg_size(data):
+    """(width, height) read from the JPEG SOF marker, or None."""
+    if not isinstance(data, (bytes, bytearray)) or data[:2] != b"\xff\xd8":
+        return None
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        length = int.from_bytes(data[i + 2:i + 4], "big")
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9,
+                      0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            height = int.from_bytes(data[i + 5:i + 7], "big")
+            width = int.from_bytes(data[i + 7:i + 9], "big")
+            return width, height
+        i += 2 + length
+    return None
+
+
+def is_black(data, pil=None, threshold=BLACK_THRESHOLD):
+    """Detect an all-black capture (what DRM-protected apps usually yield).
+
+    Returns (black: bool|None, method). With Pillow it checks the maximum
+    luminance of a downscaled image; without it, a JPEG under 0.01
+    byte/pixel counts as black (heuristic). None when it cannot tell.
+    """
+    pil = _PIL_IMAGE if pil is None else pil
+    if not data:
+        return None, "empty"
+    if pil is not False and pil is not None:
+        try:
+            import io
+            with pil.open(io.BytesIO(data)) as img:
+                img.draft("L", (img.width // 8 or 1, img.height // 8 or 1))
+                gray = img.convert("L")
+                gray.thumbnail((160, 90))
+                _low, high = gray.getextrema()
+            return high <= threshold, "luminance"
+        except Exception:
+            pass
+    dims = jpeg_size(data)
+    if not dims or not dims[0] or not dims[1]:
+        return None, "unknown"
+    return len(data) < dims[0] * dims[1] * BLACK_BYTES_PER_PIXEL, "size"
+
+
+def build_meta(ok, ts, app_id=None, app_name=None, trigger="manual",
+               error=None, size=None, dims=None, black=None, method=None):
+    """Object published on <base>/screen/meta for every capture attempt."""
+    return {
+        "ok": bool(ok),
+        "ts": int(ts),
+        "time": datetime.fromtimestamp(int(ts)).astimezone().isoformat(
+            timespec="seconds"),
+        "trigger": trigger,
+        "app_id": app_id,
+        "app_name": app_name,
+        "error": None if error is None else str(error),
+        "bytes": size,
+        "width": dims[0] if dims else None,
+        "height": dims[1] if dims else None,
+        "black": black,
+        "black_method": method,
+        "drm_suspected": bool(ok and black),
+    }
+
+
+def app_names(apps_response=None, launch_response=None, inputs=None):
+    """Build {appId: name} from listApps, listLaunchPoints and the inputs."""
+    names = dict(FIXED_APP_NAMES)
+    for response, list_key in ((apps_response, "apps"),
+                               (launch_response, "launchPoints")):
+        payload = (response or {}).get("payload") if isinstance(
+            response, dict) else None
+        for item in (payload or {}).get(list_key) or []:
+            if isinstance(item, dict) and item.get("id") and item.get("title"):
+                names[str(item["id"])] = str(item["title"])
+    for entry in inputs or []:
+        if entry.get("app_id") and entry.get("label"):
+            names[entry["app_id"]] = entry["label"]
+    return names
+
+
+def external_inputs(response):
+    """tv/getExternalInputList as a list of id, label, app_id, connected."""
+    payload = (response or {}).get("payload") if isinstance(response,
+                                                            dict) else None
+    out = []
+    for d in (payload or {}).get("devices") or []:
+        if isinstance(d, dict) and d.get("id"):
+            out.append({"id": d.get("id"), "label": d.get("label"),
+                        "app_id": d.get("appId"),
+                        "connected": bool(d.get("connected"))})
+    return out
+
+
+def _session_ip(endpoint):
+    text = str(endpoint or "").strip()
+    if text.startswith("::ffff:"):
+        text = text[7:]
+    if text.startswith("[") and "]" in text:
+        return text[1:text.index("]")]
+    if text.count(":") == 1:
+        text = text.split(":", 1)[0]
+    return text
+
+
+def _seconds(ticks):
+    value = _number(ticks)
+    return None if value is None else int(value // TICKS_PER_SECOND)
+
+
+def item_title(item):
+    """Human-readable title of a Jellyfin NowPlayingItem."""
+    name = item.get("Name") or ""
+    kind = item.get("Type")
+    if kind == "Episode" and item.get("SeriesName"):
+        season, episode = item.get("ParentIndexNumber"), item.get(
+            "IndexNumber")
+        sxe = ""
+        if isinstance(season, int) and isinstance(episode, int):
+            sxe = " S%02dE%02d" % (season, episode)
+        return ("%s%s — %s" % (item["SeriesName"], sxe, name)).strip(" —")
+    if kind == "Movie" and item.get("ProductionYear"):
+        return "%s (%s)" % (name, item["ProductionYear"])
+    if kind == "Audio" and item.get("Artists"):
+        return "%s — %s" % (", ".join(map(str, item["Artists"])), name)
+    return name or None
+
+
+def jellyfin_now_playing(sessions, tv_host, device=None):
+    """Jellyfin session playing on the TV -> now_playing dict, or None.
+
+    The TV session is matched by IP (RemoteEndPoint == TV host), by a
+    configurable DeviceName substring, or by a webOS client.
+    """
+    if not isinstance(sessions, list):
+        return None
+    matches = []
+    for s in sessions:
+        if not isinstance(s, dict) or not isinstance(
+                s.get("NowPlayingItem"), dict):
+            continue
+        device_name = str(s.get("DeviceName") or "").lower()
+        client = str(s.get("Client") or "").lower()
+        if device:
+            match = device.lower() in device_name
+        else:
+            match = (_session_ip(s.get("RemoteEndPoint")) == tv_host
+                     or "webos" in client or "webos" in device_name)
+        if match:
+            matches.append(s)
+    if not matches:
+        return None
+    matches.sort(key=lambda s: str(s.get("LastActivityDate") or ""),
+                 reverse=True)
+    s = matches[0]
+    item = s["NowPlayingItem"]
+    play = s.get("PlayState") if isinstance(s.get("PlayState"), dict) else {}
+    return {
+        "source": "jellyfin",
+        "type": item.get("Type"),
+        "title": item_title(item),
+        "name": item.get("Name"),
+        "series": item.get("SeriesName"),
+        "season": item.get("ParentIndexNumber"),
+        "episode": item.get("IndexNumber"),
+        "year": item.get("ProductionYear"),
+        "item_id": item.get("Id"),
+        "position_s": _seconds(play.get("PositionTicks")),
+        "duration_s": _seconds(item.get("RunTimeTicks")),
+        "paused": bool(play.get("IsPaused")),
+        "device": s.get("DeviceName"),
+    }
+
+
+def current_program(response, now=None):
+    """Program on air from tv/getChannelProgramInfo, or None."""
+    payload = (response or {}).get("payload") if isinstance(response,
+                                                            dict) else None
+    programs = (payload or {}).get("programList") or []
+    if not programs:
+        return None
+    chosen = programs[0]
+    if now is not None:
+        for p in programs:
+            start = str(p.get("localStartTime") or p.get("startTime") or "")
+            end = str(p.get("localEndTime") or p.get("endTime") or "")
+            if start and end and start <= now <= end:
+                chosen = p
+                break
+    return {"title": chosen.get("programName"),
+            "description": chosen.get("description"),
+            "start": chosen.get("localStartTime") or chosen.get("startTime"),
+            "end": chosen.get("localEndTime") or chosen.get("endTime")}
+
+
+class TVState:
+    """Aggregates what is known about the TV into the <base>/state JSON."""
+
+    def __init__(self):
+        self.connected = False
+        self.power = None
+        self.app_id = None
+        self.volume = None
+        self.muted = None
+        self.sound_output = None
+        self.channel = None
+        self.program = None
+        self.now_playing = None
+        self.names = dict(FIXED_APP_NAMES)
+        self.inputs = []
+
+    # -- events (each one receives the whole SSAP message) ------------------
+    @staticmethod
+    def _payload(message):
+        if not isinstance(message, dict) or response_error(message):
+            return None
+        payload = message.get("payload")
+        return payload if isinstance(payload, dict) else None
+
+    def apply_app(self, message):
+        p = self._payload(message)
+        if p is None or "appId" not in p:
+            return
+        new = p.get("appId") or None
+        if new != self.app_id:
+            if new != APP_JELLYFIN:
+                self.now_playing = None
+            if new != APP_LIVETV:
+                self.channel = None
+                self.program = None
+        self.app_id = new
+
+    def apply_power(self, message):
+        p = self._payload(message)
+        if p is not None and p.get("state"):
+            self.power = str(p["state"])
+
+    def apply_volume(self, message):
+        p = self._payload(message)
+        if p is None:
+            return
+        volume = p.get("volume")
+        if isinstance(p.get("volumeStatus"), dict):  # webOS 5+ format
+            volume = p["volumeStatus"].get("volume", volume)
+            p = dict(p, muted=p["volumeStatus"].get("muteStatus"))
+        if isinstance(volume, (int, float)) and not isinstance(volume, bool):
+            self.volume = int(volume)
+        muted = p.get("muted", p.get("mute"))
+        if isinstance(muted, bool):
+            self.muted = muted
+
+    def apply_sound_output(self, message):
+        p = self._payload(message)
+        if p is not None and p.get("soundOutput"):
+            self.sound_output = str(p["soundOutput"])
+
+    def apply_channel(self, message):
+        p = self._payload(message)
+        if p is None:
+            return
+        if p.get("channelId") or p.get("channelNumber"):
+            new = {"number": p.get("channelNumber"),
+                   "name": p.get("channelName"),
+                   "id": p.get("channelId")}
+            if new != self.channel:
+                self.program = None
+            self.channel = new
+        else:
+            self.channel = None
+            self.program = None
+
+    def disconnect(self):
+        self.connected = False
+        self.power = "Off"
+        self.app_id = None
+        self.channel = None
+        self.program = None
+        self.now_playing = None
+
+    # -- reading --------------------------------------------------------
+    def app_name(self):
+        if not self.app_id:
+            return None
+        if self.app_id in self.names:
+            return self.names[self.app_id]
+        entry = self.current_input()
+        return (entry or {}).get("label") or self.app_id
+
+    def current_input(self):
+        for e in self.inputs:
+            if self.app_id and e.get("app_id") == self.app_id:
+                return {"id": e["id"], "label": e.get("label")}
+        return None
+
+    def media_state(self):
+        if self.now_playing:
+            return "paused" if self.now_playing.get("paused") else "playing"
+        return None
+
+    def title(self):
+        if self.now_playing and self.now_playing.get("title"):
+            return self.now_playing["title"]
+        if self.program and self.program.get("title"):
+            return self.program["title"]
+        return None
+
+    def snapshot(self, ts):
+        return {
+            "connected": bool(self.connected),
+            "power": self.power,
+            "app_id": self.app_id,
+            "app_name": self.app_name(),
+            "media_state": self.media_state(),
+            "title": self.title(),
+            "volume": self.volume,
+            "muted": self.muted,
+            "sound_output": self.sound_output,
+            "input": self.current_input(),
+            "channel": self.channel,
+            "program": self.program,
+            "now_playing": self.now_playing,
+            "ts": int(ts),
+        }
+
+
+def discovery_configs(cfg, topics, version=None):
+    """[(topic, config)] for Home Assistant MQTT discovery."""
+    prefix = cfg["topic_prefix"].rstrip("/")
+    disc = (cfg.get("discovery_prefix") or "homeassistant").rstrip("/")
+    node = cfg.get("discovery_node_id") or "lgtv_remote"
+    device = {"identifiers": [node],
+              "name": cfg.get("device_name") or "LG TV",
+              "manufacturer": "LG", "model": "webOS",
+              "sw_version": version or __version__}
+    availability = [{"topic": prefix + "/status",
+                     "value_template":
+                         "{{ 'online' if value_json.ok else 'offline' }}"}]
+    state = topics["state"]
+    items = [
+        ("image", "screen", {
+            "name": "TV screen", "image_topic": topics["image"],
+            "content_type": "image/jpeg", "icon": "mdi:television"}),
+        ("button", "capture", {
+            "name": "Capture screen", "command_topic": prefix + "/capture",
+            "payload_press": "{}", "icon": "mdi:camera",
+            "availability": availability}),
+        ("sensor", "app", {
+            "name": "Current app", "state_topic": state,
+            "icon": "mdi:application",
+            "value_template": "{% if not value_json.connected %}off"
+                              "{% else %}{{ value_json.app_name or "
+                              "value_json.app_id or '—' }}{% endif %}"}),
+        ("sensor", "title", {
+            "name": "Now playing", "state_topic": state,
+            "icon": "mdi:play-box-outline",
+            "value_template": "{{ (value_json.title or '—')[:250] }}"}),
+        ("sensor", "media_state", {
+            "name": "Media state", "state_topic": state,
+            "icon": "mdi:play-pause",
+            "value_template": "{{ value_json.media_state or 'unknown' }}"}),
+        ("sensor", "state", {
+            "name": "TV state", "state_topic": state,
+            "json_attributes_topic": state, "icon": "mdi:code-json",
+            "value_template": "{{ value_json.power or 'Off' }}"}),
+        ("sensor", "capture_time", {
+            "name": "Last capture", "state_topic": topics["meta"],
+            "json_attributes_topic": topics["meta"],
+            "device_class": "timestamp", "icon": "mdi:camera-timer",
+            "value_template": "{{ value_json.time }}"}),
+    ]
+    out = []
+    for component, object_id, config in items:
+        config = dict(config)
+        config["unique_id"] = "%s_%s" % (node, object_id)
+        config["device"] = device
+        out.append(("%s/%s/%s/%s/config" % (disc, component, node, object_id),
+                    config))
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -549,6 +1014,11 @@ class Daemon:
         self.tv_closed = None
         self.mqtt = None
         self.mqtt_ok = False
+        self.topics = output_topics(cfg)
+        self.state = TVState()
+        self._last_state = None
+        self._capture_lock = None
+        self.download = self.download_http
 
     # -- MQTT ----------------------------------------------------------
     def start_mqtt(self):
@@ -584,6 +1054,8 @@ class Daemon:
                       % (self.cfg["mqtt_host"], self.cfg["mqtt_port"],
                          self.prefix))
         self.publish_status()
+        self.publish_discovery()
+        self.publish_state(force=True)
 
     def _mqtt_disconnected(self, client, userdata, flags, reason_code,
                            properties):
@@ -595,7 +1067,7 @@ class Daemon:
     def _mqtt_message(self, client, userdata, message):
         topic = message.topic
         if topic in (self.status_topic, self.error_topic,
-                     self.keyboard_topic):
+                     self.keyboard_topic) or topic in self.topics.values():
             return  # do not reprocess what we published ourselves
         if not topic.startswith(self.prefix + "/"):
             return
@@ -629,6 +1101,212 @@ class Daemon:
             self.queue.put_nowait((sub, payload))
         except asyncio.QueueFull:
             self.log.warning("queue full; command %s dropped" % sub)
+
+    def _publish(self, topic, payload, retain=False):
+        if self.mqtt is None or not self.mqtt_ok:
+            return False
+        try:
+            self.mqtt.publish(topic, payload, qos=0, retain=retain)
+            return True
+        except Exception as exc:
+            self.log.debug("MQTT: failed to publish %s: %s" % (topic, exc))
+            return False
+
+    def publish_discovery(self):
+        if not self.cfg.get("discovery", True):
+            return
+        for topic, config in discovery_configs(self.cfg, self.topics):
+            self._publish(topic, json.dumps(config, ensure_ascii=False),
+                          retain=True)
+
+    # -- TV state ----------------------------------------------------------
+    def publish_state(self, force=False):
+        """Publish <base>/state (retained) when something changed."""
+        snap = self.state.snapshot(time.time())
+        key = json.dumps(dict(snap, ts=0), sort_keys=True, ensure_ascii=False)
+        if not force and key == self._last_state:
+            return False
+        self._last_state = key
+        self._publish(self.topics["state"],
+                      json.dumps(snap, ensure_ascii=False), retain=True)
+        self.log.debug("state: %s" % key)
+        return True
+
+    def _state_event(self, apply):
+        def callback(message):
+            app_before = self.state.app_id
+            apply(message)
+            self.publish_state()
+            if self.state.app_id != app_before:
+                self.log.info("TV: foreground app: %s"
+                              % (self.state.app_name() or "-"))
+                if self.loop is not None:
+                    self.loop.create_task(self.refresh_extras())
+        return callback
+
+    async def refresh_extras(self):
+        """Data that depends on the current app (Jellyfin, live TV EPG)."""
+        try:
+            await self.refresh_jellyfin()
+            await self.refresh_program()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.log.debug("extras: %s: %s" % (type(exc).__name__, exc))
+        self.publish_state()
+
+    def fetch_jellyfin(self):
+        """GET Jellyfin /Sessions (blocking; runs in a thread)."""
+        import urllib.request
+        url = self.cfg["jellyfin_url"].rstrip("/") + \
+            "/Sessions?ActiveWithinSeconds=900"
+        request = urllib.request.Request(url, headers={
+            "Authorization": 'MediaBrowser Token="%s"'
+                             % self.cfg["jellyfin_api_key"],
+            "Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=8) as r:
+            return json.loads(r.read(4 * 1024 * 1024).decode("utf-8"))
+
+    async def refresh_jellyfin(self):
+        if self.state.app_id != APP_JELLYFIN:
+            self.state.now_playing = None
+            return
+        if not (self.cfg.get("jellyfin_url")
+                and self.cfg.get("jellyfin_api_key")):
+            return
+        try:
+            sessions = await asyncio.to_thread(self.fetch_jellyfin)
+        except Exception as exc:
+            self.log.debug("Jellyfin: %s: %s" % (type(exc).__name__, exc))
+            return
+        self.state.now_playing = jellyfin_now_playing(
+            sessions, self.cfg["host"], self.cfg.get("jellyfin_device"))
+
+    async def refresh_program(self):
+        if self.state.app_id != APP_LIVETV or self.ssap is None:
+            self.state.program = None
+            return
+        try:
+            response = await self.ssap.request(
+                "ssap://tv/getChannelProgramInfo", {}, timeout=8)
+        except Exception as exc:
+            self.log.debug("program: %s" % exc)
+            return
+        if response_error(response) is None:
+            self.state.program = current_program(
+                response, datetime.now().strftime("%Y,%m,%d,%H,%M,%S"))
+
+    async def periodic_state(self):
+        """Light polling only for what has no subscription (Jellyfin, EPG)."""
+        last_program = 0.0
+        while True:
+            await asyncio.sleep(max(2, int(self.cfg.get("jellyfin_poll_s")
+                                           or 10)))
+            if not self.tv_ws_ok:
+                continue
+            if self.state.app_id == APP_JELLYFIN:
+                await self.refresh_jellyfin()
+            elif self.state.app_id == APP_LIVETV and \
+                    time.monotonic() - last_program >= PROGRAM_INTERVAL:
+                last_program = time.monotonic()
+                await self.refresh_program()
+            self.publish_state()
+
+    async def load_catalog(self, ssap):
+        """App names and external inputs (once per connection)."""
+        responses = {}
+        for key, uri in (("apps", "com.webos.applicationManager/listApps"),
+                         ("launch",
+                          "com.webos.applicationManager/listLaunchPoints"),
+                         ("inputs", "tv/getExternalInputList")):
+            try:
+                responses[key] = await ssap.request(uri, {}, timeout=10)
+            except Exception as exc:
+                self.log.warning("TV: %s unavailable: %s" % (uri, exc))
+        self.state.inputs = external_inputs(responses.get("inputs"))
+        self.state.names = app_names(responses.get("apps"),
+                                     responses.get("launch"),
+                                     self.state.inputs)
+
+    async def subscribe_state(self, ssap):
+        for uri, apply in (
+                ("com.webos.service.tvpower/power/getPowerState",
+                 self.state.apply_power),
+                ("com.webos.applicationManager/getForegroundAppInfo",
+                 self.state.apply_app),
+                ("audio/getVolume", self.state.apply_volume),
+                ("com.webos.service.apiadapter/audio/getSoundOutput",
+                 self.state.apply_sound_output),
+                ("tv/getCurrentChannel", self.state.apply_channel)):
+            callback = self._state_event(apply)
+            try:
+                response = await ssap.subscribe(uri, callback)
+                callback(response)
+            except Exception as exc:
+                self.log.warning("TV: subscription %s unavailable: %s"
+                                 % (uri, exc))
+
+    # -- screen capture --------------------------------------------------
+    def download_http(self, uri):
+        """Download the JPEG from the TV (blocking; runs in a thread)."""
+        import urllib.request
+        with urllib.request.urlopen(uri, timeout=10) as r:
+            data = r.read(CAPTURE_MAX_BYTES + 1)
+        if len(data) > CAPTURE_MAX_BYTES:
+            raise ValueError("capture larger than %d bytes" % CAPTURE_MAX_BYTES)
+        return data
+
+    async def capture(self, trigger="manual"):
+        """executeOneShot -> download the JPEG -> publish image and meta."""
+        if self._capture_lock is None:
+            self._capture_lock = asyncio.Lock()
+        async with self._capture_lock:
+            ts = time.time()
+            app_id, app_name = self.state.app_id, self.state.app_name()
+            try:
+                response = await self.ssap_request(
+                    "ssap://tv/executeOneShot", {})
+                uri = capture_uri(response, self.cfg["host"])
+                if uri is None:
+                    raise RuntimeError("imageUri missing or not on the TV: "
+                                       "%.160s" % json.dumps(
+                                           response, ensure_ascii=False))
+                data = await asyncio.to_thread(self.download, uri)
+                if not data:
+                    raise RuntimeError("empty capture")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                error = exc if isinstance(exc, (RuntimeError,
+                                                ConnectionError)) \
+                    else "%s: %s" % (type(exc).__name__, exc)
+                meta = build_meta(False, ts, app_id, app_name, trigger,
+                                  error=error)
+                self.log.warning("capture (%s): %s" % (trigger, meta["error"]))
+                self._publish(self.topics["meta"],
+                              json.dumps(meta, ensure_ascii=False),
+                              retain=True)
+                return meta
+            black, method = is_black(data)
+            meta = build_meta(True, ts, app_id, app_name, trigger,
+                              size=len(data), dims=jpeg_size(data),
+                              black=black, method=method)
+            self._publish(self.topics["image"], data, retain=True)
+            self._publish(self.topics["meta"],
+                          json.dumps(meta, ensure_ascii=False), retain=True)
+            self.log.info("capture (%s): %d bytes, app %s%s"
+                          % (trigger, len(data), app_name or "-",
+                             ", BLACK SCREEN (DRM?)" if black else ""))
+            return meta
+
+    async def periodic_capture(self):
+        interval = int(self.cfg.get("capture_interval_s") or 0)
+        if interval <= 0:
+            return
+        while True:
+            await asyncio.sleep(interval)
+            if self.tv_ws_ok and self.state.power in (None, "Active"):
+                await self.capture("auto")
 
     # -- status --------------------------------------------------------
     def publish_status(self):
@@ -699,6 +1377,8 @@ class Daemon:
             finally:
                 self.tv_ws_ok = False
                 self.keyboard_focus = None
+                self.state.disconnect()
+                self.publish_state()
                 ssap, self.ssap = self.ssap, None
                 if ssap is not None:
                     await ssap.close()
@@ -718,7 +1398,8 @@ class Daemon:
     async def connect_tv(self):
         uri = "ws://%s:3000" % self.cfg["host"]
         self.log.info("TV: connecting to %s" % uri)
-        ws = await websockets.connect(uri, open_timeout=10, ping_interval=None)
+        ws = await websockets.connect(uri, open_timeout=10, ping_interval=None,
+                                      max_size=8 * 1024 * 1024)
         self.tv_closed = asyncio.Event()
         ssap = SSAPClient(ws, self.log)
         ssap.on_close = self.tv_closed.set
@@ -742,6 +1423,11 @@ class Daemon:
             self._keyboard_event(response)
         except Exception as exc:
             self.log.warning("TV: registerRemoteKeyboard unavailable: %s" % exc)
+        self.state.connected = True
+        await self.load_catalog(ssap)
+        await self.subscribe_state(ssap)
+        await self.refresh_extras()
+        self.publish_state(force=True)
         await self.tv_closed.wait()
 
     # -- pointer -------------------------------------------------------
@@ -886,6 +1572,9 @@ class Daemon:
                 return
             self.log.info("command key: %s -> %s ok" % (key, action["uri"]))
 
+        elif sub == "capture":
+            await self.capture("manual")
+
         elif sub == "button":
             name = sanitize_button(payload)
             if name is None:
@@ -932,6 +1621,8 @@ class Daemon:
             asyncio.create_task(self.tv_supervisor(), name="tv"),
             asyncio.create_task(self.process(), name="queue"),
             asyncio.create_task(self.periodic_status(), name="status"),
+            asyncio.create_task(self.periodic_state(), name="state"),
+            asyncio.create_task(self.periodic_capture(), name="capture"),
         ]
         self.log.info("started %s: TV %s, MQTT %s:%s%s, prefix %s"
                       % (__version__, self.cfg["host"], self.cfg["mqtt_host"],
@@ -998,9 +1689,22 @@ def load_config(path, environment=None, require_file=True):
     if not 1 <= cfg["mqtt_port"] <= 65535:
         raise InvalidConfig("'mqtt_port' out of range 1..65535")
 
-    for key in ("mqtt_username", "mqtt_password"):
+    for key in ("mqtt_username", "mqtt_password", "jellyfin_url",
+                "jellyfin_api_key", "jellyfin_device", "state_topic",
+                "screen_topic"):
         if cfg.get(key) is not None and not isinstance(cfg[key], str):
             raise InvalidConfig("'%s' must be a string" % key)
+
+    for key, minimum in (("capture_interval_s", CAPTURE_INTERVAL_MIN),
+                         ("jellyfin_poll_s", 2)):
+        try:
+            value = int(cfg[key])
+        except (TypeError, ValueError):
+            raise InvalidConfig("'%s' must be an integer" % key)
+        if value < 0 or (key == "capture_interval_s" and 0 < value < minimum) \
+                or (key != "capture_interval_s" and value < minimum):
+            raise InvalidConfig("'%s' invalid (0 or >= %d)" % (key, minimum))
+        cfg[key] = value
 
     try:
         mode = os.stat(path).st_mode & 0o777
